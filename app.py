@@ -2,15 +2,14 @@
 import streamlit as st
 import requests
 import pandas as pd
-import numpy as np
 import time
 
 from paper_matcher import rank_papers
 
 
-# --------------------------------------------------
+# ==================================================
 # 1. STREAMLIT CONFIGURATION
-# --------------------------------------------------
+# ==================================================
 
 st.set_page_config(
     page_title="ResearchMate AI",
@@ -19,17 +18,20 @@ st.set_page_config(
 )
 
 st.title("📚 ResearchMate AI")
-st.subheader("AI-powered Research Paper Recommendation System")
+
+st.subheader(
+    "AI-Powered Research Paper Recommendation System"
+)
 
 st.write(
-    "Enter a research topic or question to discover "
-    "relevant scholarly papers using OpenAI semantic matching."
+    "Discover relevant scholarly research papers "
+    "using OpenAlex and OpenAI semantic embeddings."
 )
 
 
-# --------------------------------------------------
-# 2. ABSTRACT RECONSTRUCTION
-# --------------------------------------------------
+# ==================================================
+# 2. RECONSTRUCT ABSTRACT
+# ==================================================
 
 def reconstruct_abstract(inverted_index):
 
@@ -48,9 +50,9 @@ def reconstruct_abstract(inverted_index):
     )
 
 
-# --------------------------------------------------
-# 3. FETCH PAPERS FROM OPENALEX
-# --------------------------------------------------
+# ==================================================
+# 3. FETCH RESEARCH PAPERS FROM OPENALEX
+# ==================================================
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_openalex_papers(
@@ -76,11 +78,13 @@ def fetch_openalex_papers(
     filters = []
 
     if year_from is not None:
+
         filters.append(
             f"from_publication_date:{int(year_from)}-01-01"
         )
 
     if year_to is not None:
+
         filters.append(
             f"to_publication_date:{int(year_to)}-12-31"
         )
@@ -89,6 +93,7 @@ def fetch_openalex_papers(
         params["filter"] = ",".join(filters)
 
     # Retry temporary OpenAlex rate limits
+
     for attempt in range(5):
 
         response = requests.get(
@@ -107,17 +112,21 @@ def fetch_openalex_papers(
             )
 
             try:
+
                 wait_seconds = (
                     float(retry_after)
                     if retry_after
                     else min(2 ** (attempt + 1), 30)
                 )
+
             except (TypeError, ValueError):
+
                 wait_seconds = min(
                     2 ** (attempt + 1), 30
                 )
 
             if attempt == 4:
+
                 raise requests.HTTPError(
                     "OpenAlex rate limit exceeded. "
                     "Please try again later.",
@@ -125,6 +134,7 @@ def fetch_openalex_papers(
                 )
 
             time.sleep(wait_seconds)
+
             continue
 
         response.raise_for_status()
@@ -146,7 +156,9 @@ def fetch_openalex_papers(
                 item.get("abstract_inverted_index")
             )
 
-            authorships = item.get("authorships") or []
+            authorships = (
+                item.get("authorships") or []
+            )
 
             authors = []
 
@@ -194,10 +206,7 @@ def fetch_openalex_papers(
                 "paper_url": (
                     doi
                     if doi
-                    else (
-                        landing
-                        or item.get("id")
-                    )
+                    else landing or item.get("id")
                 ),
 
                 "journal": (
@@ -219,20 +228,20 @@ def fetch_openalex_papers(
     return []
 
 
-# --------------------------------------------------
-# 4. SIDEBAR SEARCH SETTINGS
-# --------------------------------------------------
+# ==================================================
+# 4. SIDEBAR SETTINGS
+# ==================================================
 
 with st.sidebar:
 
-    st.header("Search Settings")
+    st.header("⚙️ Search Settings")
 
     number = st.slider(
         "Number of papers to retrieve",
-        10,
-        100,
-        50,
-        10
+        min_value=10,
+        max_value=100,
+        value=50,
+        step=10
     )
 
     current_year = pd.Timestamp.now().year
@@ -253,49 +262,47 @@ with st.sidebar:
             value=(2018, current_year)
         )
 
-    st.caption(
-        "Paper source: OpenAlex"
-    )
+    st.divider()
 
-    st.caption(
-        "Semantic matching: OpenAI"
-    )
+    st.caption("Paper retrieval: OpenAlex")
+
+    st.caption("Semantic matching: OpenAI")
 
 
-# --------------------------------------------------
-# 5. USER RESEARCH QUERY
-# --------------------------------------------------
+# ==================================================
+# 5. RESEARCH QUESTION INPUT
+# ==================================================
 
 query = st.text_area(
-    "Research topic / research question",
+    "🔍 Research topic / research question",
 
     placeholder=(
-        "Example: Role of vitamin C and "
-        "oxidative stress in skin cancer"
+        "Example: Relationship between air pollution, "
+        "oxidative stress and urinary 8-OHdG levels"
     ),
 
-    height=100
+    height=110
 )
 
 search_clicked = st.button(
-    "🔎 Find Recommended Papers",
+    "Find Recommended Research Papers",
     type="primary",
     use_container_width=True
 )
 
 
-# --------------------------------------------------
-# 6. OPENAI API CONFIGURATION
-# --------------------------------------------------
+# ==================================================
+# 6. OPENAI API KEY
+# ==================================================
 
 api_key = st.secrets.get(
     "OPENAI_API_KEY", ""
 )
 
 
-# --------------------------------------------------
-# 7. SEARCH AND SEMANTIC MATCHING
-# --------------------------------------------------
+# ==================================================
+# 7. PAPER RETRIEVAL AND RANKING
+# ==================================================
 
 if search_clicked:
 
@@ -317,7 +324,7 @@ if search_clicked:
         try:
 
             with st.spinner(
-                "Retrieving papers from OpenAlex..."
+                "Step 1/2: Retrieving papers from OpenAlex..."
             ):
 
                 papers = fetch_openalex_papers(
@@ -331,80 +338,84 @@ if search_clicked:
 
                 st.warning(
                     "No research papers found. "
-                    "Try another research topic."
+                    "Try a broader research topic."
                 )
 
             else:
 
                 with st.spinner(
-                    "Generating OpenAI embeddings "
-                    "and matching research papers..."
+                    "Step 2/2: Matching papers using OpenAI embeddings..."
                 ):
 
                     ranked = rank_papers(
                         query=query.strip(),
-
                         papers=papers,
-
                         api_key=api_key,
-
                         top_k=20
                     )
 
-                st.session_state[
-                    "ranked_papers"
-                ] = ranked
+                st.session_state["ranked_papers"] = ranked
 
-                st.session_state[
-                    "last_query"
-                ] = query.strip()
+                st.session_state["last_query"] = (
+                    query.strip()
+                )
 
-                st.session_state[
-                    "retrieved_count"
-                ] = len(papers)
+                st.session_state["retrieved_count"] = (
+                    len(papers)
+                )
+
+                st.session_state["search_error"] = None
 
         except requests.RequestException as exc:
 
-            st.error(
+            st.session_state["search_error"] = (
                 f"OpenAlex retrieval error: {exc}"
             )
 
         except Exception as exc:
 
-            st.error(
+            st.session_state["search_error"] = (
                 f"Application error: {exc}"
             )
 
 
-# --------------------------------------------------
-# 8. DISPLAY RECOMMENDED PAPERS
-# --------------------------------------------------
+# ==================================================
+# 8. DISPLAY ERRORS
+# ==================================================
+
+if st.session_state.get("search_error"):
+
+    st.error(
+        st.session_state["search_error"]
+    )
+
+
+# ==================================================
+# 9. DISPLAY RECOMMENDED PAPERS
+# ==================================================
 
 if "ranked_papers" in st.session_state:
 
-    ranked = st.session_state[
-        "ranked_papers"
-    ]
+    ranked = st.session_state["ranked_papers"]
 
     st.divider()
 
     st.markdown(
-        f"### Recommendations for: "
+        f"### 📚 Recommendations for: "
         f"*{st.session_state['last_query']}*"
     )
 
     st.caption(
-        f"Retrieved "
-        f"{st.session_state['retrieved_count']} "
+        f"Retrieved {st.session_state['retrieved_count']} "
         f"papers from OpenAlex. "
-        f"Ranked using OpenAI semantic similarity."
+        f"Ranked using OpenAI semantic embeddings."
     )
 
     if not ranked:
 
         st.info(
             "No papers could be ranked. "
-            "Try a broader research topic."
+            "Try another research topic."
         )
 
     else:
@@ -433,32 +444,36 @@ if "ranked_papers" in st.session_state:
                 with col2:
 
                     st.metric(
-                        "OpenAI Similarity",
+                        "Cosine Similarity",
                         f"{paper['similarity']:.3f}"
                     )
 
-                st.write(
-                    paper["abstract"]
-                    or "Abstract unavailable."
-                )
+                with st.expander(
+                    "Read abstract and paper details"
+                ):
 
-                st.caption(
-                    f"Type: {paper['type']} | "
-                    f"Citations: {paper['citations']}"
-                )
-
-                if paper.get("doi"):
-
-                    st.markdown(
-                        f"[Open DOI]({paper['doi']})"
+                    st.write(
+                        paper["abstract"]
+                        or "Abstract unavailable."
                     )
 
-                elif paper.get("paper_url"):
-
-                    st.markdown(
-                        f"[Open paper record]"
-                        f"({paper['paper_url']})"
+                    st.write(
+                        f"**Publication type:** {paper['type']}"
                     )
+
+                    st.write(
+                        f"**Citations:** {paper['citations']}"
+                    )
+
+                    st.write(
+                        f"**DOI:** {paper['doi'] or 'Unavailable'}"
+                    )
+
+                    if paper.get("paper_url"):
+
+                        st.markdown(
+                            f"[Open research paper]({paper['paper_url']})"
+                        )
 
         # CSV EXPORT
 
@@ -470,27 +485,25 @@ if "ranked_papers" in st.session_state:
 
         st.download_button(
 
-            "⬇️ Download Recommendations as CSV",
+            label="⬇️ Download Recommendations as CSV",
 
             data=csv,
 
-            file_name=(
-                "researchmate_recommendations.csv"
-            ),
+            file_name="researchmate_recommendations.csv",
 
             mime="text/csv"
         )
 
 
-# --------------------------------------------------
-# 9. FOOTER
-# --------------------------------------------------
+# ==================================================
+# 10. FOOTER
+# ==================================================
 
 st.divider()
 
 st.caption(
     "ResearchMate AI is a research discovery and "
-    "recommendation tool. Similarity scores measure "
-    "text similarity, not research quality, scientific "
-    "validity or probability of relevance."
+    "recommendation tool. Cosine similarity measures "
+    "textual similarity, not scientific quality, "
+    "research validity or probability of relevance."
 )
