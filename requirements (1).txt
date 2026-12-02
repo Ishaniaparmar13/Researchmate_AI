@@ -1,0 +1,6 @@
+streamlit
+requests
+pandas
+scikit-learn
+langchain-core>=0.3.0
+langgraph>=0.2.0
