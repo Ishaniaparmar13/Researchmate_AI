@@ -3,31 +3,69 @@ import numpy as np
 from openai import OpenAI
 
 
-def rank_papers(query, papers, api_key, top_k=20):
+# --------------------------------------------------
+# 1. OPENAI EMBEDDING CONFIGURATION
+# --------------------------------------------------
+
+EMBEDDING_MODEL = "text-embedding-3-small"
+
+BATCH_SIZE = 64
+
+
+# --------------------------------------------------
+# 2. RANK PAPERS USING SEMANTIC SIMILARITY
+# --------------------------------------------------
+
+def rank_papers(
+    query,
+    papers,
+    api_key,
+    top_k=20
+):
     """
     Rank research papers using OpenAI embeddings
     and cosine similarity.
 
-    Parameters:
-        query: User's research question
-        papers: List of papers retrieved from OpenAlex
-        api_key: OpenAI API key
-        top_k: Number of recommended papers
+    Parameters
+    ----------
+    query : str
+        User's research topic or question.
 
-    Returns:
-        Papers sorted by semantic similarity.
+    papers : list
+        Papers retrieved from OpenAlex.
+
+    api_key : str
+        OpenAI API key.
+
+    top_k : int
+        Number of recommended papers.
+
+    Returns
+    -------
+    list
+        Papers sorted by descending semantic similarity.
     """
 
+    # Validate research query.
     if not query or not query.strip():
-        raise ValueError("Research query cannot be empty.")
+
+        raise ValueError(
+            "Research query cannot be empty."
+        )
+
+    # Validate API key.
+    if not api_key:
+
+        raise ValueError(
+            "OpenAI API key is missing."
+        )
 
     if not papers:
         return []
 
-    # Initialize OpenAI client
-    client = OpenAI(api_key=api_key)
+    # Keep papers with at least a title or abstract.
+    usable_papers = []
 
-    # Prepare research paper text
     paper_texts = []
 
     for paper in papers:
@@ -35,37 +73,88 @@ def rank_papers(query, papers, api_key, top_k=20):
         title = paper.get("title") or ""
         abstract = paper.get("abstract") or ""
 
-        # Use title even if abstract is unavailable
-        text = f"Title: {title}\nAbstract: {abstract}"
+        if not title.strip() and not abstract.strip():
+            continue
 
+        text = (
+            f"Title: {title}\n"
+            f"Abstract: {abstract}"
+        )
+
+        usable_papers.append(paper)
+
+        # Limit the text sent for each paper.
         paper_texts.append(text[:6000])
 
-    # Combine query and paper texts
-    inputs = [query.strip()] + paper_texts
+    if not usable_papers:
+        return []
 
-    # Generate embeddings using OpenAI
-    response = client.embeddings.create(
-        model="text-embedding-3-small",
-        input=inputs
+    # Initialize OpenAI client.
+    client = OpenAI(
+        api_key=api_key,
+        timeout=60.0,
+        max_retries=2
     )
 
-    # Preserve original input order
-    embeddings = sorted(
-        response.data,
-        key=lambda item: item.index
+    # --------------------------------------------------
+    # 3. GENERATE QUERY EMBEDDING
+    # --------------------------------------------------
+
+    query_response = client.embeddings.create(
+        model=EMBEDDING_MODEL,
+        input=[query.strip()]
     )
 
-    vectors = np.array(
-        [item.embedding for item in embeddings],
+    query_vector = np.array(
+        query_response.data[0].embedding,
         dtype=np.float32
     )
 
-    # Separate query and paper embeddings
-    query_vector = vectors[0]
-    paper_vectors = vectors[1:]
+    # --------------------------------------------------
+    # 4. GENERATE PAPER EMBEDDINGS IN BATCHES
+    # --------------------------------------------------
 
-    # Calculate cosine similarity
+    paper_vectors = []
+
+    for start in range(
+        0,
+        len(paper_texts),
+        BATCH_SIZE
+    ):
+
+        batch = paper_texts[
+            start:start + BATCH_SIZE
+        ]
+
+        response = client.embeddings.create(
+            model=EMBEDDING_MODEL,
+            input=batch
+        )
+
+        # Preserve the original input order.
+        ordered_data = sorted(
+            response.data,
+            key=lambda item: item.index
+        )
+
+        batch_vectors = [
+            item.embedding
+            for item in ordered_data
+        ]
+
+        paper_vectors.extend(batch_vectors)
+
+    paper_vectors = np.array(
+        paper_vectors,
+        dtype=np.float32
+    )
+
+    # --------------------------------------------------
+    # 5. CALCULATE COSINE SIMILARITY
+    # --------------------------------------------------
+
     query_norm = np.linalg.norm(query_vector)
+
     paper_norms = np.linalg.norm(
         paper_vectors,
         axis=1
@@ -77,10 +166,16 @@ def rank_papers(query, papers, api_key, top_k=20):
         paper_norms * query_norm + 1e-10
     )
 
-    # Attach similarity scores to papers
+    # --------------------------------------------------
+    # 6. ATTACH SIMILARITY SCORES
+    # --------------------------------------------------
+
     ranked_papers = []
 
-    for paper, score in zip(papers, similarities):
+    for paper, score in zip(
+        usable_papers,
+        similarities
+    ):
 
         result = paper.copy()
 
@@ -88,10 +183,14 @@ def rank_papers(query, papers, api_key, top_k=20):
 
         ranked_papers.append(result)
 
-    # Sort by highest similarity
+    # --------------------------------------------------
+    # 7. SORT PAPERS BY RELEVANCE
+    # --------------------------------------------------
+
     ranked_papers.sort(
-        key=lambda x: x["similarity"],
+        key=lambda item: item["similarity"],
         reverse=True
     )
 
-    return ranked_papers[:top_k]
+    # Return top recommendations.
+    return ranked_papers[:max(1, int(top_k))]
