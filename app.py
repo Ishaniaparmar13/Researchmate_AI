@@ -1,16 +1,17 @@
 
 import os
 import time
-import requests
+
 import pandas as pd
+import requests
 import streamlit as st
 
 from paper_matcher import rank_papers
 
 
-# =====================================================
-# 1. STREAMLIT CONFIGURATION
-# =====================================================
+# --------------------------------------------------
+# 1. PAGE CONFIGURATION
+# --------------------------------------------------
 
 st.set_page_config(
     page_title="ResearchMate AI",
@@ -19,34 +20,41 @@ st.set_page_config(
 )
 
 st.title("📚 ResearchMate AI")
-st.subheader("AI-Powered Research Paper Recommendation System")
+st.subheader("AI-powered Research Paper Recommendation System")
 
 st.write(
-    "Discover scholarly research papers using OpenAlex "
-    "and rank them using OpenAI semantic embeddings."
+    "Enter a research topic or question to discover "
+    "relevant scholarly papers ranked using AI embeddings."
 )
 
 
-# =====================================================
-# 2. API KEY CONFIGURATION
-# =====================================================
+# --------------------------------------------------
+# 2. OPENAI API KEY
+# --------------------------------------------------
 
 def get_openai_api_key():
-    """Read API key safely from Streamlit Secrets or environment."""
+    """Read the API key from Streamlit Secrets or environment."""
 
     try:
-        key = st.secrets.get("OPENAI_API_KEY", "")
+        api_key = st.secrets.get("OPENAI_API_KEY", "")
     except Exception:
-        key = ""
+        api_key = ""
 
-    return key or os.getenv("OPENAI_API_KEY", "")
+    if not api_key:
+        api_key = os.getenv("OPENAI_API_KEY", "")
+
+    return api_key.strip() if api_key else ""
 
 
-# =====================================================
-# 3. RECONSTRUCT OPENALEX ABSTRACT
-# =====================================================
+OPENAI_API_KEY = get_openai_api_key()
+
+
+# --------------------------------------------------
+# 3. RECONSTRUCT ABSTRACT FROM OPENALEX
+# --------------------------------------------------
 
 def reconstruct_abstract(inverted_index):
+    """Convert OpenAlex inverted abstract index into text."""
 
     if not inverted_index:
         return ""
@@ -58,13 +66,14 @@ def reconstruct_abstract(inverted_index):
             positions[index] = word
 
     return " ".join(
-        positions[i] for i in sorted(positions)
+        positions[index]
+        for index in sorted(positions)
     )
 
 
-# =====================================================
+# --------------------------------------------------
 # 4. FETCH PAPERS FROM OPENALEX
-# =====================================================
+# --------------------------------------------------
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_openalex_papers(
@@ -73,6 +82,7 @@ def fetch_openalex_papers(
     year_from=None,
     year_to=None
 ):
+    """Retrieve research papers from the OpenAlex API."""
 
     url = "https://api.openalex.org/works"
 
@@ -102,130 +112,133 @@ def fetch_openalex_papers(
     if filters:
         params["filter"] = ",".join(filters)
 
-    # Retry rate limits and temporary server errors.
+    headers = {
+        "User-Agent": "ResearchMateAI/1.0"
+    }
 
-    retry_status_codes = {429, 500, 502, 503, 504}
+    response = None
 
+    # Retry temporary errors and rate limits.
     for attempt in range(5):
 
         try:
             response = requests.get(
                 url,
                 params=params,
-                headers={
-                    "User-Agent": "ResearchMateAI/2.0"
-                },
+                headers=headers,
                 timeout=40
             )
 
-        except requests.RequestException:
+            if response.status_code == 429:
+                retry_after = response.headers.get("Retry-After")
 
+                try:
+                    wait_seconds = (
+                        float(retry_after)
+                        if retry_after
+                        else min(2 ** (attempt + 1), 30)
+                    )
+                except (TypeError, ValueError):
+                    wait_seconds = min(
+                        2 ** (attempt + 1), 30
+                    )
+
+                if attempt == 4:
+                    response.raise_for_status()
+
+                time.sleep(wait_seconds)
+                continue
+
+            if response.status_code in (500, 502, 503, 504):
+                if attempt == 4:
+                    response.raise_for_status()
+
+                time.sleep(min(2 ** attempt, 15))
+                continue
+
+            response.raise_for_status()
+            break
+
+        except requests.RequestException:
             if attempt == 4:
                 raise
 
-            time.sleep(min(2 ** attempt, 16))
-            continue
+            time.sleep(min(2 ** attempt, 15))
 
-        if response.status_code in retry_status_codes:
+    if response is None:
+        raise requests.RequestException(
+            "Could not connect to OpenAlex."
+        )
 
-            if attempt == 4:
-                response.raise_for_status()
+    results = response.json().get("results", [])
 
-            retry_after = response.headers.get(
-                "Retry-After"
-            )
+    papers = []
 
-            try:
-                wait_seconds = (
-                    float(retry_after)
-                    if retry_after
-                    else min(2 ** (attempt + 1), 30)
-                )
-            except (TypeError, ValueError):
-                wait_seconds = min(
-                    2 ** (attempt + 1), 30
-                )
+    for item in results:
 
-            time.sleep(wait_seconds)
-            continue
+        title = item.get("title") or "Title unavailable"
 
-        response.raise_for_status()
+        abstract = reconstruct_abstract(
+            item.get("abstract_inverted_index")
+        )
 
-        results = response.json().get("results", [])
+        # Extract authors.
+        authorships = item.get("authorships") or []
 
-        papers = []
+        authors = []
 
-        for item in results:
+        for author in authorships[:8]:
 
-            title = item.get("title") or "Title unavailable"
-
-            abstract = reconstruct_abstract(
-                item.get("abstract_inverted_index")
-            )
-
-            authorships = item.get("authorships") or []
-
-            authors = []
-
-            for auth in authorships[:8]:
-
-                author_name = (
-                    auth.get("author") or {}
-                ).get("display_name")
-
-                if author_name:
-                    authors.append(author_name)
-
-            doi = item.get("doi")
-
-            location = item.get("primary_location") or {}
-
-            source_name = (
-                location.get("source") or {}
+            author_name = (
+                author.get("author") or {}
             ).get("display_name")
 
-            landing_page = location.get("landing_page_url")
+            if author_name:
+                authors.append(author_name)
 
-            papers.append({
+        # Extract DOI and publication information.
+        doi = item.get("doi")
 
-                "title": title,
+        location = item.get("primary_location") or {}
 
-                "authors": (
-                    ", ".join(authors)
-                    if authors
-                    else "Authors unavailable"
-                ),
+        source_name = (
+            location.get("source") or {}
+        ).get("display_name")
 
-                "year": item.get("publication_year"),
+        landing_page = location.get("landing_page_url")
 
-                "abstract": abstract,
+        paper_url = (
+            doi
+            if doi
+            else landing_page or item.get("id")
+        )
 
-                "doi": doi,
+        papers.append({
+            "title": title,
+            "authors": (
+                ", ".join(authors)
+                if authors
+                else "Authors unavailable"
+            ),
+            "year": item.get("publication_year"),
+            "abstract": abstract,
+            "doi": doi,
+            "paper_url": paper_url,
+            "journal": source_name or "Source unavailable",
+            "citations": item.get("cited_by_count", 0),
+            "type": item.get("type", "unknown")
+        })
 
-                "paper_url": (
-                    doi or landing_page or item.get("id")
-                ),
-
-                "journal": source_name or "Source unavailable",
-
-                "citations": item.get("cited_by_count", 0),
-
-                "type": item.get("type", "unknown")
-
-            })
-
-        return papers
-
-    return []
+    return papers
 
 
-# =====================================================
-# 5. SEARCH SETTINGS
-# =====================================================
+# --------------------------------------------------
+# 5. SIDEBAR SETTINGS
+# --------------------------------------------------
 
 with st.sidebar:
 
-    st.header("⚙️ Search Settings")
+    st.header("⚙️ Search settings")
 
     number = st.slider(
         "Number of papers to retrieve",
@@ -255,142 +268,125 @@ with st.sidebar:
 
     st.divider()
 
-    st.caption("Paper retrieval: OpenAlex")
-    st.caption("Semantic embeddings: OpenAI")
-    st.caption("Embedding model: text-embedding-3-small")
+    st.caption(
+        "Paper source: OpenAlex"
+    )
+
+    st.caption(
+        "Ranking model: OpenAI text-embedding-3-small"
+    )
+
+    if OPENAI_API_KEY:
+        st.success("OpenAI API key configured")
+    else:
+        st.warning("OpenAI API key not configured")
 
 
-# =====================================================
-# 6. RESEARCH QUESTION INPUT
-# =====================================================
+# --------------------------------------------------
+# 6. RESEARCH QUERY INPUT
+# --------------------------------------------------
 
 query = st.text_area(
-    "🔍 Enter your research topic or question",
-
+    "Research topic / research question",
     placeholder=(
-        "Example: Relationship between PM2.5 exposure, "
-        "oxidative stress and urinary 8-OHdG levels"
+        "Example: Role of air pollution in oxidative "
+        "DNA damage and urinary 8-OHdG levels"
     ),
-
     height=110
 )
 
 search_clicked = st.button(
-    "🔎 Find Recommended Research Papers",
+    "🔎 Find recommended papers",
     type="primary",
     use_container_width=True
 )
 
 
-# =====================================================
+# --------------------------------------------------
 # 7. SEARCH AND RANK PAPERS
-# =====================================================
+# --------------------------------------------------
 
 if search_clicked:
 
-    # Clear previous search results before a new search.
-
+    # Clear previous results before a new search.
     st.session_state.pop("ranked_papers", None)
     st.session_state.pop("last_query", None)
     st.session_state.pop("retrieved_count", None)
-    st.session_state.pop("search_error", None)
-    st.session_state.pop("search_message", None)
 
     if not query.strip():
 
-        st.warning("Please enter a research question.")
+        st.warning(
+            "Please enter a research topic first."
+        )
+
+    elif not OPENAI_API_KEY:
+
+        st.error(
+            "OpenAI API key is missing. "
+            "Please add OPENAI_API_KEY to Streamlit Secrets."
+        )
 
     else:
 
-        api_key = get_openai_api_key()
-
-        if not api_key:
-
-            st.error(
-                "OPENAI_API_KEY is missing. "
-                "Configure it in Streamlit Cloud Secrets."
-            )
-
-        else:
+        with st.spinner(
+            "Retrieving papers from OpenAlex and ranking with OpenAI..."
+        ):
 
             try:
 
-                # STEP 1: Retrieve actual research papers.
-
-                with st.spinner(
-                    "Step 1/2: Searching OpenAlex..."
-                ):
-
-                    papers = fetch_openalex_papers(
-                        query.strip(),
-                        number,
-                        year_from,
-                        year_to
-                    )
-
-                st.session_state["retrieved_count"] = len(papers)
+                # Step 1: Retrieve papers.
+                papers = fetch_openalex_papers(
+                    query.strip(),
+                    number,
+                    year_from,
+                    year_to
+                )
 
                 if not papers:
 
-                    st.session_state["search_message"] = (
-                        "No research papers found. "
-                        "Try a broader search query."
+                    st.warning(
+                        "No papers were found. "
+                        "Try a broader research topic."
                     )
 
                 else:
 
-                    # STEP 2: Semantic matching with OpenAI.
+                    # Step 2: Rank using OpenAI embeddings.
+                    ranked = rank_papers(
+                        query=query.strip(),
+                        papers=papers,
+                        api_key=OPENAI_API_KEY,
+                        top_k=20
+                    )
 
-                    with st.spinner(
-                        "Step 2/2: Matching papers using OpenAI..."
-                    ):
-
-                        ranked = rank_papers(
-                            query=query.strip(),
-                            papers=papers,
-                            api_key=api_key,
-                            top_k=20
-                        )
-
+                    # Step 3: Save results in session state.
                     st.session_state["ranked_papers"] = ranked
 
-                    st.session_state["last_query"] = query.strip()
+                    st.session_state["last_query"] = (
+                        query.strip()
+                    )
 
-                    if not ranked:
-
-                        st.session_state["search_message"] = (
-                            "No papers could be ranked."
-                        )
+                    st.session_state["retrieved_count"] = (
+                        len(papers)
+                    )
 
             except requests.RequestException as exc:
 
-                st.session_state["search_error"] = (
-                    f"OpenAlex API error: {exc}"
+                st.error(
+                    f"Could not retrieve papers from OpenAlex: {exc}"
                 )
 
             except Exception as exc:
 
-                st.session_state["search_error"] = (
-                    f"ResearchMate AI error: {exc}"
+                st.error(
+                    f"An error occurred during paper retrieval "
+                    f"or ranking: {exc}"
                 )
 
 
-# =====================================================
-# 8. DISPLAY SEARCH STATUS
-# =====================================================
-
-if st.session_state.get("search_error"):
-
-    st.error(st.session_state["search_error"])
-
-if st.session_state.get("search_message"):
-
-    st.info(st.session_state["search_message"])
-
-
-# =====================================================
-# 9. DISPLAY RECOMMENDED PAPERS
-# =====================================================
+# --------------------------------------------------
+# 8. DISPLAY RECOMMENDED PAPERS
+# --------------------------------------------------
 
 if "ranked_papers" in st.session_state:
 
@@ -399,19 +395,26 @@ if "ranked_papers" in st.session_state:
     st.divider()
 
     st.markdown(
-        f"### 📚 Recommendations for: "
+        f"### 📑 Recommendations for: "
         f"*{st.session_state['last_query']}*"
     )
 
     st.caption(
-        f"OpenAlex retrieved "
-        f"{st.session_state['retrieved_count']} records. "
-        f"OpenAI ranked the papers by semantic similarity."
+        f"Retrieved {st.session_state['retrieved_count']} "
+        f"records from OpenAlex. "
+        f"{len(ranked)} records ranked using semantic similarity."
     )
 
-    if ranked:
+    if not ranked:
 
-        for i, paper in enumerate(ranked, start=1):
+        st.info(
+            "No papers could be ranked. "
+            "Try another research topic."
+        )
+
+    else:
+
+        for index, paper in enumerate(ranked, start=1):
 
             with st.container(border=True):
 
@@ -420,80 +423,75 @@ if "ranked_papers" in st.session_state:
                 with col1:
 
                     st.markdown(
-                        f"**{i}. {paper.get('title', 'Title unavailable')}**"
+                        f"**{index}. {paper['title']}**"
                     )
 
                     st.caption(
-                        f"{paper.get('authors', 'Authors unavailable')} · "
-                        f"{paper.get('year') or 'Year unavailable'} · "
-                        f"{paper.get('journal', 'Source unavailable')}"
+                        f"{paper['authors']} · "
+                        f"{paper['year'] or 'Year unavailable'} · "
+                        f"{paper['journal']}"
                     )
 
                 with col2:
 
-                    similarity = paper.get("similarity", 0.0)
-
                     st.metric(
-                        "Cosine Similarity",
-                        f"{similarity:.3f}"
+                        "Cosine similarity",
+                        f"{paper['similarity']:.3f}"
                     )
 
-                with st.expander(
-                    "Read abstract and publication details"
-                ):
+                abstract = paper.get("abstract", "")
 
-                    st.write(
-                        paper.get("abstract")
-                        or "Abstract unavailable."
+                if abstract:
+                    st.write(abstract)
+                else:
+                    st.info("Abstract unavailable.")
+
+                st.caption(
+                    f"Type: {paper['type']} | "
+                    f"Citations: {paper['citations']}"
+                )
+
+                if paper.get("doi"):
+
+                    st.markdown(
+                        f"[Open DOI]({paper['doi']})"
                     )
 
-                    st.write(
-                        f"**Publication type:** "
-                        f"{paper.get('type', 'unknown')}"
+                elif paper.get("paper_url"):
+
+                    st.markdown(
+                        f"[Open paper record]({paper['paper_url']})"
                     )
 
-                    st.write(
-                        f"**Citation count:** "
-                        f"{paper.get('citations', 0)}"
-                    )
-
-                    st.write(
-                        f"**DOI:** "
-                        f"{paper.get('doi') or 'Unavailable'}"
-                    )
-
-                    if paper.get("paper_url"):
-
-                        st.markdown(
-                            f"[Open original research record]"
-                            f"({paper['paper_url']})"
-                        )
-
-        # EXPORT RESULTS
+        # --------------------------------------------------
+        # 9. CSV EXPORT
+        # --------------------------------------------------
 
         export_df = pd.DataFrame(ranked)
 
-        csv = export_df.to_csv(
+        csv_data = export_df.to_csv(
             index=False
         ).encode("utf-8")
 
         st.download_button(
-            label="⬇️ Download Recommendations as CSV",
-            data=csv,
+            label="⬇️ Download recommendations as CSV",
+            data=csv_data,
             file_name="researchmate_recommendations.csv",
-            mime="text/csv"
+            mime="text/csv",
+            use_container_width=True
         )
 
 
-# =====================================================
+# --------------------------------------------------
 # 10. FOOTER
-# =====================================================
+# --------------------------------------------------
 
 st.divider()
 
 st.caption(
-    "ResearchMate AI is a research discovery and ranking tool. "
-    "Cosine similarity measures textual similarity, not "
-    "scientific quality, research validity or probability "
-    "of relevance. Always verify findings against original papers."
+    "ResearchMate AI is a research discovery and ranking aid. "
+    "Similarity scores measure textual semantic similarity; "
+    "they do not measure scientific quality or prove that a "
+    "paper supports a particular claim. Always critically "
+    "evaluate the original research."
 )
