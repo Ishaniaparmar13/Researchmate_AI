@@ -2,6 +2,7 @@ import streamlit as st
 import requests
 import pandas as pd
 import numpy as np
+import time
 from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
 
@@ -24,14 +25,16 @@ def reconstruct_abstract(inverted_index):
             positions[index] = word
     return " ".join(positions[i] for i in sorted(positions))
 
+@st.cache_data(ttl=3600, show_spinner=False)
 def fetch_openalex_papers(query, per_page=50, year_from=None, year_to=None):
     url = "https://api.openalex.org/works"
     params = {
         "search": query,
         "per-page": min(max(int(per_page), 10), 100),
         "sort": "relevance_score:desc",
-        "select": "id,doi,title,publication_year,authorships,abstract_inverted_index,primary_location, cited_by_count,type"
+        "select": "id,doi,title,publication_year,authorships,abstract_inverted_index,primary_location,cited_by_count,type"
     }
+
     filters = []
     if year_from:
         filters.append(f"from_publication_date:{int(year_from)}-01-01")
@@ -40,36 +43,65 @@ def fetch_openalex_papers(query, per_page=50, year_from=None, year_to=None):
     if filters:
         params["filter"] = ",".join(filters)
 
-    response = requests.get(url, params=params, timeout=40)
-    response.raise_for_status()
-    results = response.json().get("results", [])
+    # Retry temporary OpenAlex rate limits (HTTP 429).
+    for attempt in range(5):
+        response = requests.get(
+            url,
+            params=params,
+            headers={"User-Agent": "ResearchMateAI/1.0 (research paper discovery app)"},
+            timeout=40
+        )
 
-    papers = []
-    for item in results:
-        title = item.get("title") or "Title unavailable"
-        abstract = reconstruct_abstract(item.get("abstract_inverted_index"))
-        authorships = item.get("authorships") or []
-        authors = []
-        for auth in authorships[:8]:
-            name = (auth.get("author") or {}).get("display_name")
-            if name:
-                authors.append(name)
-        doi = item.get("doi")
-        location = item.get("primary_location") or {}
-        source = (location.get("source") or {}).get("display_name")
-        landing = location.get("landing_page_url")
-        papers.append({
-            "title": title,
-            "authors": ", ".join(authors) if authors else "Authors unavailable",
-            "year": item.get("publication_year"),
-            "abstract": abstract,
-            "doi": doi,
-            "paper_url": doi if doi else (landing or item.get("id")),
-            "journal": source or "Source unavailable",
-            "citations": item.get("cited_by_count", 0),
-            "type": item.get("type", "unknown")
-        })
-    return papers
+        if response.status_code == 429:
+            retry_after = response.headers.get("Retry-After")
+            try:
+                wait_seconds = float(retry_after) if retry_after else min(2 ** (attempt + 1), 30)
+            except (TypeError, ValueError):
+                wait_seconds = min(2 ** (attempt + 1), 30)
+
+            if attempt == 4:
+                raise requests.HTTPError(
+                    "OpenAlex is still rate-limiting requests. Please wait a little and try again.",
+                    response=response
+                )
+
+            time.sleep(wait_seconds)
+            continue
+
+        response.raise_for_status()
+        results = response.json().get("results", [])
+
+        papers = []
+        for item in results:
+            title = item.get("title") or "Title unavailable"
+            abstract = reconstruct_abstract(item.get("abstract_inverted_index"))
+            authorships = item.get("authorships") or []
+            authors = []
+            for auth in authorships[:8]:
+                name = (auth.get("author") or {}).get("display_name")
+                if name:
+                    authors.append(name)
+
+            doi = item.get("doi")
+            location = item.get("primary_location") or {}
+            source_name = (location.get("source") or {}).get("display_name")
+            landing = location.get("landing_page_url")
+
+            papers.append({
+                "title": title,
+                "authors": ", ".join(authors) if authors else "Authors unavailable",
+                "year": item.get("publication_year"),
+                "abstract": abstract,
+                "doi": doi,
+                "paper_url": doi if doi else (landing or item.get("id")),
+                "journal": source_name or "Source unavailable",
+                "citations": item.get("cited_by_count", 0),
+                "type": item.get("type", "unknown")
+            })
+
+        return papers
+
+    return []
 
 @st.cache_resource
 def get_model():
